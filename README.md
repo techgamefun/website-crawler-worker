@@ -17,9 +17,18 @@ Gmail queues. Those remain the responsibility of the existing
   existing Upstash REST queue.
 - `WEB_CRAWLER_SERVICE_URLS`: one or more comma-separated crawler HTTP service
   URLs. Entries may include `/health`.
+- When a crawl job is claimed, the worker probes all configured services'
+  `/health` endpoints concurrently, waiting up to 60 seconds for readiness.
+  Responsive services are used in round-robin order; unavailable services are
+  retried on later work. If none pass health checks, the worker falls back to
+  the configured pool and existing crawl retries. Warm results are reused for
+  up to 10 minutes when all services respond, or retried sooner for partial or
+  failed pools. It does not ping services while the crawl queue is empty.
 - `WORKER_CONCURRENCY`: overall worker goroutines (1–50, default 10).
 - `CRAWL_JOB_CONCURRENCY`: maximum simultaneous crawls (1–10, default 5).
-- `WORKER_POLL_INTERVAL`: queue polling interval (default 2s).
+- `WORKER_POLL_INTERVAL`: wait between checks when the queue is empty (default
+  2s). The worker checks immediately at startup and refills newly freed crawl
+  capacity without waiting for this interval.
 - `WORKER_RECOVERY_INTERVAL`: database recovery interval (default 30s).
 - `WORKER_EXIT_WHEN_IDLE`: optionally stop polling after the queue has remained
   idle long enough; defaults to `false` for a long-running worker.
@@ -37,6 +46,9 @@ go test .\...
 go vet .\...
 go run .\cmd\worker
 ```
+
+Automated tests are kept in the top-level `tests` directory and exercise the
+worker through its exported package API.
 
 ## Deploy
 

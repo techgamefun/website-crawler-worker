@@ -37,23 +37,28 @@ type claimedJob struct {
 }
 
 type Runner struct {
-	config         Config
-	logger         *slog.Logger
-	redis          *redisREST
-	httpClient     *http.Client
-	database       *pgxpool.Pool
-	crawlSlots     chan struct{}
-	crawlerIndex   atomic.Uint64
-	inFlight       atomic.Int32
-	jobsDispatched atomic.Int32
-	lastActivity   atomic.Int64
+	config                  Config
+	logger                  *slog.Logger
+	redis                   *redisREST
+	httpClient              *http.Client
+	database                *pgxpool.Pool
+	crawlSlots              chan struct{}
+	crawlSlotFreed          chan struct{}
+	crawlerPoolMu           sync.Mutex
+	readyCrawlerServiceURLs []string
+	crawlerPoolWarmUntil    time.Time
+	crawlerIndex            atomic.Uint64
+	inFlight                atomic.Int32
+	jobsDispatched          atomic.Int32
+	lastActivity            atomic.Int64
 }
 
 func New(config Config, logger *slog.Logger) *Runner {
 	return &Runner{
-		config: config,
-		logger: logger,
-		redis:  newRedisREST(config.RedisRESTURL, config.RedisRESTToken),
+		config:         config,
+		logger:         logger,
+		redis:          newRedisREST(config.RedisRESTURL, config.RedisRESTToken),
+		crawlSlotFreed: make(chan struct{}, 1),
 		httpClient: &http.Client{
 			Timeout: 90 * time.Second,
 		},
@@ -104,47 +109,72 @@ func (r *Runner) Run(ctx context.Context) error {
 	}()
 
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			if r.config.ExitWhenIdle && r.atJobLimit() {
-				r.logger.Info(
-					"crawler worker batch limit reached",
-					"jobs_dispatched", r.jobsDispatched.Load(),
-					"in_flight", r.inFlight.Load(),
-				)
+		if r.config.ExitWhenIdle && r.atJobLimit() {
+			r.logger.Info(
+				"crawler worker batch limit reached",
+				"jobs_dispatched", r.jobsDispatched.Load(),
+				"in_flight", r.inFlight.Load(),
+			)
+			return nil
+		}
+		if !r.tryReserveCrawlSlot() {
+			if !WaitForCrawlWork(ctx, r.crawlSlotFreed, ticker.C) {
+				return ctx.Err()
+			}
+			continue
+		}
+		id, err := r.redis.pop(pollCtx, crawlQueueKey)
+		if err != nil {
+			r.releaseCrawlSlot()
+			r.markActivity()
+			r.logger.Error("could not poll crawl queue", "error", err)
+			if !waitForNextCrawlPoll(ctx, ticker.C) {
+				return ctx.Err()
+			}
+			continue
+		}
+		if id == "" {
+			r.releaseCrawlSlot()
+			if r.config.ExitWhenIdle && r.isIdle() {
+				r.logger.Info("crawler worker queue idle", "jobs_dispatched", r.jobsDispatched.Load())
 				return nil
 			}
-			if !r.tryReserveCrawlSlot() {
-				continue
+			if !WaitForCrawlWork(ctx, r.crawlSlotFreed, ticker.C) {
+				return ctx.Err()
 			}
-			id, err := r.redis.pop(pollCtx, crawlQueueKey)
-			if err != nil {
-				r.releaseCrawlSlot()
-				r.markActivity()
-				r.logger.Error("could not poll crawl queue", "error", err)
-				continue
-			}
-			if id == "" {
-				r.releaseCrawlSlot()
-				if r.config.ExitWhenIdle && r.isIdle() {
-					r.logger.Info("crawler worker queue idle", "jobs_dispatched", r.jobsDispatched.Load())
-					return nil
-				}
-				continue
-			}
-			if !jobIDPattern.MatchString(id) {
-				r.releaseCrawlSlot()
-				r.logger.Error("discarding invalid crawl job ID")
-				continue
-			}
-			current := job{queue: queue{jobType: "crawl", key: crawlQueueKey}, id: id}
-			if !r.dispatchJob(pollCtx, jobs, current) {
-				r.releaseCrawlSlot()
-				_ = r.redis.push(context.Background(), crawlQueueKey, id)
-			}
+			continue
 		}
+		if !jobIDPattern.MatchString(id) {
+			r.releaseCrawlSlot()
+			r.logger.Error("discarding invalid crawl job ID")
+			continue
+		}
+		current := job{queue: queue{jobType: "crawl", key: crawlQueueKey}, id: id}
+		if !r.dispatchJob(pollCtx, jobs, current) {
+			r.releaseCrawlSlot()
+			_ = r.redis.push(context.Background(), crawlQueueKey, id)
+		}
+	}
+}
+
+// WaitForCrawlWork waits for a freed crawl slot, the next poll tick, or cancellation.
+func WaitForCrawlWork(ctx context.Context, slotFreed <-chan struct{}, poll <-chan time.Time) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-slotFreed:
+		return true
+	case <-poll:
+		return true
+	}
+}
+
+func waitForNextCrawlPoll(ctx context.Context, poll <-chan time.Time) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-poll:
+		return true
 	}
 }
 
@@ -152,6 +182,10 @@ func (r *Runner) consume(ctx context.Context, jobs <-chan job) {
 	for current := range jobs {
 		err := r.process(ctx, current)
 		r.releaseCrawlSlot()
+		select {
+		case r.crawlSlotFreed <- struct{}{}:
+		default:
+		}
 		if err != nil {
 			r.markActivity()
 			r.logger.Error("crawl job dispatch failed; returning job to queue", "id", current.id, "error", err)
@@ -184,6 +218,9 @@ func (r *Runner) process(ctx context.Context, current job) error {
 	err = r.processCrawl(ctx, current.id, *claimed)
 	if err == nil {
 		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	var retryable *retryableCrawlError
@@ -292,7 +329,14 @@ func (r *Runner) releaseCrawlSlot() {
 	<-r.crawlSlots
 }
 
-func (r *Runner) nextCrawlerServiceURL() string {
+// NextCrawlerServiceURL returns the next configured crawler endpoint in round-robin order.
+func (r *Runner) NextCrawlerServiceURL() string {
+	r.crawlerPoolMu.Lock()
+	urls := r.readyCrawlerServiceURLs
+	if len(urls) == 0 {
+		urls = r.config.CrawlerServiceURLs
+	}
+	r.crawlerPoolMu.Unlock()
 	next := r.crawlerIndex.Add(1) - 1
-	return r.config.CrawlerServiceURLs[next%uint64(len(r.config.CrawlerServiceURLs))]
+	return urls[next%uint64(len(urls))]
 }

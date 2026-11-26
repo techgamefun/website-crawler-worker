@@ -81,11 +81,12 @@ func (r *Runner) postCrawlerServiceWithRetry(
 	path string,
 	body []byte,
 ) (*http.Response, error) {
-	endpoint := r.nextCrawlerServiceURL() + path
-	return postCrawlerRequestWithRetry(ctx, r.httpClient, endpoint, body, waitForCrawlerRetry)
+	endpoint := r.NextCrawlerServiceURL() + path
+	return PostCrawlerRequestWithRetry(ctx, r.httpClient, endpoint, body, waitForCrawlerRetry)
 }
 
-func postCrawlerRequestWithRetry(
+// PostCrawlerRequestWithRetry posts a JSON request and retries transient failures.
+func PostCrawlerRequestWithRetry(
 	ctx context.Context,
 	client *http.Client,
 	endpoint string,
@@ -169,6 +170,9 @@ func (r *Runner) processCrawl(ctx context.Context, jobID string, current claimed
 	if err != nil {
 		return fmt.Errorf("encode crawler request: %w", err)
 	}
+	if err := r.WarmCrawlerServices(ctx); err != nil {
+		return err
+	}
 	response, err := r.postCrawlerServiceWithRetry(ctx, "/crawl", requestBody)
 	if err != nil {
 		return fmt.Errorf("crawler service request failed: %w", err)
@@ -201,7 +205,7 @@ func (r *Runner) processCrawl(ctx context.Context, jobID string, current claimed
 }
 
 func isExcludedDomain(ctx context.Context, db *pgxpool.Pool, organizationID, websiteURL string) (bool, error) {
-	_, domain, err := normalizeWebsiteURL(websiteURL)
+	_, domain, err := NormalizeWebsiteURL(websiteURL)
 	if err != nil {
 		return false, err
 	}
@@ -224,7 +228,7 @@ func isExcludedDomain(ctx context.Context, db *pgxpool.Pool, organizationID, web
 }
 
 func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimedJob, result crawlResponse) error {
-	canonicalURL, domain, err := normalizeWebsiteURL(result.WebsiteURL)
+	canonicalURL, domain, err := NormalizeWebsiteURL(result.WebsiteURL)
 	if err != nil {
 		return fmt.Errorf("crawler returned invalid website URL: %w", err)
 	}
@@ -544,7 +548,8 @@ func pageTypeForCategory(category *string) *string {
 	return &value
 }
 
-func normalizeWebsiteURL(value string) (string, string, error) {
+// NormalizeWebsiteURL returns a canonical HTTPS URL and its normalized domain.
+func NormalizeWebsiteURL(value string) (string, string, error) {
 	if !strings.Contains(value, "://") {
 		value = "https://" + value
 	}

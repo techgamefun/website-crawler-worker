@@ -1,18 +1,17 @@
-package worker
+package tests
 
 import (
 	"strings"
 	"testing"
+
+	worker "website-crawler-worker/internal/worker"
 )
 
 func TestLoadConfigDefaultsAndConcurrency(t *testing.T) {
 	values := baseConfig()
 	values["WORKER_CONCURRENCY"] = "20"
 	values["CRAWL_JOB_CONCURRENCY"] = "4"
-	config, err := LoadConfig(func(key string) (string, bool) {
-		value, ok := values[key]
-		return value, ok
-	})
+	config, err := worker.LoadConfig(lookup(values))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,10 +31,7 @@ func TestLoadConfigEnablesBoundedScheduledRun(t *testing.T) {
 	values["WORKER_EXIT_WHEN_IDLE"] = "true"
 	values["WORKER_IDLE_EXIT_INTERVAL"] = "45s"
 	values["WORKER_MAX_JOBS_PER_RUN"] = "25"
-	config, err := LoadConfig(func(key string) (string, bool) {
-		value, ok := values[key]
-		return value, ok
-	})
+	config, err := worker.LoadConfig(lookup(values))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,10 +44,7 @@ func TestLoadConfigRequiresIdleIntervalToAllowRecovery(t *testing.T) {
 	values := baseConfig()
 	values["WORKER_EXIT_WHEN_IDLE"] = "true"
 	values["WORKER_IDLE_EXIT_INTERVAL"] = "20s"
-	_, err := LoadConfig(func(key string) (string, bool) {
-		value, ok := values[key]
-		return value, ok
-	})
+	_, err := worker.LoadConfig(lookup(values))
 	if err == nil || !strings.Contains(err.Error(), "longer than WORKER_RECOVERY_INTERVAL") {
 		t.Fatalf("expected idle interval validation error, got %v", err)
 	}
@@ -60,10 +53,7 @@ func TestLoadConfigRequiresIdleIntervalToAllowRecovery(t *testing.T) {
 func TestLoadConfigNormalizesCrawlerURLPool(t *testing.T) {
 	values := baseConfig()
 	values["WEB_CRAWLER_SERVICE_URLS"] = " https://one.example/health, https://two.example/,https://one.example "
-	config, err := LoadConfig(func(key string) (string, bool) {
-		value, ok := values[key]
-		return value, ok
-	})
+	config, err := worker.LoadConfig(lookup(values))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,10 +67,7 @@ func TestLoadConfigNormalizesCrawlerURLPool(t *testing.T) {
 func TestLoadConfigRequiresCrawlerServiceURLList(t *testing.T) {
 	values := baseConfig()
 	delete(values, "WEB_CRAWLER_SERVICE_URLS")
-	_, err := LoadConfig(func(key string) (string, bool) {
-		value, ok := values[key]
-		return value, ok
-	})
+	_, err := worker.LoadConfig(lookup(values))
 	if err == nil || !strings.Contains(err.Error(), "WEB_CRAWLER_SERVICE_URLS") {
 		t.Fatalf("expected crawler URL validation error, got %v", err)
 	}
@@ -89,12 +76,25 @@ func TestLoadConfigRequiresCrawlerServiceURLList(t *testing.T) {
 func TestLoadConfigRejectsInvalidConcurrency(t *testing.T) {
 	values := baseConfig()
 	values["CRAWL_JOB_CONCURRENCY"] = "11"
-	_, err := LoadConfig(func(key string) (string, bool) {
-		value, ok := values[key]
-		return value, ok
-	})
+	_, err := worker.LoadConfig(lookup(values))
 	if err == nil || !strings.Contains(err.Error(), "CRAWL_JOB_CONCURRENCY") {
 		t.Fatalf("expected crawl concurrency validation error, got %v", err)
+	}
+}
+
+func TestLoadConfigRequiresIdleExitForJobLimit(t *testing.T) {
+	values := baseConfig()
+	values["WORKER_MAX_JOBS_PER_RUN"] = "25"
+	_, err := worker.LoadConfig(lookup(values))
+	if err == nil || !strings.Contains(err.Error(), "WORKER_EXIT_WHEN_IDLE") {
+		t.Fatalf("expected idle-exit validation error, got %v", err)
+	}
+}
+
+func lookup(values map[string]string) worker.LookupEnv {
+	return func(key string) (string, bool) {
+		value, ok := values[key]
+		return value, ok
 	}
 }
 

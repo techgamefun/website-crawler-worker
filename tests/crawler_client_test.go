@@ -1,20 +1,113 @@
-package worker
+package tests
 
 import (
 	"context"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	worker "website-crawler-worker/internal/worker"
 )
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (roundTripper roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return roundTripper(request)
+}
+
+func TestProbeCrawlerServicesReturnsOnlyHealthyEndpoints(t *testing.T) {
+	var healthyCalls, unhealthyCalls atomic.Int32
+	healthy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		healthyCalls.Add(1)
+		if request.URL.Path != "/health" {
+			t.Errorf("health request path = %q", request.URL.Path)
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer healthy.Close()
+	unhealthy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		unhealthyCalls.Add(1)
+		writer.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unhealthy.Close()
+
+	got, err := worker.ProbeCrawlerServices(
+		context.Background(),
+		&http.Client{Timeout: time.Second},
+		[]string{healthy.URL, unhealthy.URL},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []string{healthy.URL}) {
+		t.Fatalf("healthy crawler URLs = %#v, want only %q", got, healthy.URL)
+	}
+	if healthyCalls.Load() != 1 || unhealthyCalls.Load() != 1 {
+		t.Fatalf("health probe counts = %d and %d, want one request each", healthyCalls.Load(), unhealthyCalls.Load())
+	}
+}
+
+func TestProbeCrawlerServicesPingsEndpointsConcurrently(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce atomic.Bool
+	releaseAll := func() {
+		if releaseOnce.CompareAndSwap(false, true) {
+			close(release)
+		}
+	}
+	defer releaseAll()
+
+	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-request.Context().Done():
+			return
+		}
+		writer.WriteHeader(http.StatusOK)
+	})
+	first := httptest.NewServer(handler)
+	defer first.Close()
+	second := httptest.NewServer(handler)
+	defer second.Close()
+
+	type probeResult struct {
+		urls []string
+		err  error
+	}
+	done := make(chan probeResult, 1)
+	go func() {
+		urls, err := worker.ProbeCrawlerServices(
+			context.Background(),
+			&http.Client{Timeout: time.Second},
+			[]string{first.URL, second.URL},
+		)
+		done <- probeResult{urls: urls, err: err}
+	}()
+
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			releaseAll()
+			t.Fatal("health probes were not started concurrently")
+		}
+	}
+	releaseAll()
+	result := <-done
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	if len(result.urls) != 2 {
+		t.Fatalf("healthy crawler URL count = %d, want 2", len(result.urls))
+	}
 }
 
 func TestPostCrawlerRequestRetriesTransientStatuses(t *testing.T) {
@@ -33,7 +126,7 @@ func TestPostCrawlerRequestRetriesTransientStatuses(t *testing.T) {
 	})}
 	var delays []time.Duration
 
-	response, err := postCrawlerRequestWithRetry(
+	response, err := worker.PostCrawlerRequestWithRetry(
 		context.Background(),
 		client,
 		"https://crawler.example/crawl",
@@ -71,7 +164,7 @@ func TestPostCrawlerRequestRetriesNetworkErrors(t *testing.T) {
 	})}
 	var delays []time.Duration
 
-	response, err := postCrawlerRequestWithRetry(
+	response, err := worker.PostCrawlerRequestWithRetry(
 		context.Background(),
 		client,
 		"https://crawler.example/crawl",
@@ -101,7 +194,7 @@ func TestPostCrawlerRequestDoesNotRetryNonTransientStatus(t *testing.T) {
 	})}
 	waitCalled := false
 
-	response, err := postCrawlerRequestWithRetry(
+	response, err := worker.PostCrawlerRequestWithRetry(
 		context.Background(),
 		client,
 		"https://crawler.example/crawl",
@@ -121,14 +214,14 @@ func TestPostCrawlerRequestDoesNotRetryNonTransientStatus(t *testing.T) {
 }
 
 func TestNormalizeWebsiteURL(t *testing.T) {
-	gotURL, gotDomain, err := normalizeWebsiteURL("https://www.example.com/path?q=1")
+	gotURL, gotDomain, err := worker.NormalizeWebsiteURL("https://www.example.com/path?q=1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if gotURL != "https://example.com/" || gotDomain != "example.com" {
 		t.Fatalf("normalized URL/domain = (%q, %q)", gotURL, gotDomain)
 	}
-	if _, _, err := normalizeWebsiteURL("file:///etc/passwd"); err == nil {
+	if _, _, err := worker.NormalizeWebsiteURL("file:///etc/passwd"); err == nil {
 		t.Fatal("expected non-HTTP URL to be rejected")
 	}
 }
