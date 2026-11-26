@@ -1,0 +1,45 @@
+name: Website crawler worker
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-crawler-worker
+  cancel-in-progress: false
+
+jobs:
+  crawl-queued-websites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Test crawler worker
+        run: go test ./...
+
+      - name: Process crawl queue until idle
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          WEB_CRAWLER_SERVICE_URLS: ${{ secrets.WEB_CRAWLER_SERVICE_URLS }}
+          WORKER_CONCURRENCY: "10"
+          CRAWL_JOB_CONCURRENCY: "5"
+          WORKER_POLL_INTERVAL: 2s
+          WORKER_RECOVERY_INTERVAL: 30s
+          WORKER_EXIT_WHEN_IDLE: "true"
+          WORKER_IDLE_EXIT_INTERVAL: 45s
+          WORKER_MAX_JOBS_PER_RUN: "25"
+        run: go run ./cmd/worker
