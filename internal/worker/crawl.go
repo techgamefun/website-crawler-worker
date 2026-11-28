@@ -252,14 +252,6 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 	if err != nil {
 		return fmt.Errorf("encode website topics: %w", err)
 	}
-	emailsJSON, err := marshalJSONText(result.Emails)
-	if err != nil {
-		return fmt.Errorf("encode crawl emails: %w", err)
-	}
-	phonesJSON, err := marshalJSONText(result.Phones)
-	if err != nil {
-		return fmt.Errorf("encode crawl phones: %w", err)
-	}
 	socialJSON, err := marshalJSONText(result.SocialLinks)
 	if err != nil {
 		return fmt.Errorf("encode crawl social links: %w", err)
@@ -277,10 +269,10 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 			home_page_url, home_content, about_page_url, about_content,
 			blog_page_url, blog_content, service_page_url, service_content,
 			contact_page_url, contact_content, goals_page_url, goals_content,
-			classification_signals, emails, phones, social_links, source, crawled_at
+			classification_signals, social_links, source, crawled_at
 		) VALUES (
 			gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-			$11, $12, $13, $14, $15, $16, $17, $18, $19, $20, 'crawler', now()
+			$11, $12, $13, $14, $15, $16, $17, $18, 'crawler', now()
 		)
 		ON CONFLICT (organization_id, website_url) DO UPDATE SET
 			created_by_user_id = EXCLUDED.created_by_user_id,
@@ -292,14 +284,13 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 			contact_page_url = EXCLUDED.contact_page_url, contact_content = EXCLUDED.contact_content,
 			goals_page_url = EXCLUDED.goals_page_url, goals_content = EXCLUDED.goals_content,
 			classification_signals = EXCLUDED.classification_signals,
-			emails = EXCLUDED.emails, phones = EXCLUDED.phones,
 			social_links = EXCLUDED.social_links, source = 'crawler', crawled_at = now()
 		RETURNING id::text
 	`, current.organizationID, current.userID, result.WebsiteURL, result.SiteType,
 		result.HomePageURL, result.HomeContent, result.AboutPageURL, result.AboutContent,
 		result.BlogPageURL, result.BlogContent, result.ServicePageURL, result.ServiceContent,
 		result.ContactPageURL, result.ContactContent, result.GoalsPageURL, result.GoalsContent,
-		signalsJSON, emailsJSON, phonesJSON, socialJSON,
+		signalsJSON, socialJSON,
 	).Scan(&crawlID)
 	if err != nil {
 		return fmt.Errorf("save website crawl: %w", err)
@@ -333,6 +324,16 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 	if err != nil {
 		return fmt.Errorf("save website registry record: %w", err)
 	}
+	if err := importCrawlContacts(
+		ctx,
+		tx,
+		current,
+		websiteID,
+		result.Emails,
+		result.Phones,
+	); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE website_crawl_jobs
 		SET status = 'succeeded', crawl_id = $2, error = NULL,
@@ -341,7 +342,14 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 	`, jobID, crawlID); err != nil {
 		return fmt.Errorf("mark crawl job successful: %w", err)
 	}
-	followups, err := r.insertFollowupJobs(ctx, tx, current, websiteID, canonicalURL, domain, crawlID)
+	followups, err := r.insertFollowupJobs(
+		ctx,
+		tx,
+		current,
+		websiteID,
+		canonicalURL,
+		crawlID,
+	)
 	if err != nil {
 		return err
 	}
@@ -361,39 +369,27 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 	return nil
 }
 
-func (r *Runner) insertFollowupJobs(ctx context.Context, tx pgx.Tx, current claimedJob, websiteID, websiteURL, domain, crawlID string) ([]job, error) {
+func (r *Runner) insertFollowupJobs(
+	ctx context.Context,
+	tx pgx.Tx,
+	current claimedJob,
+	websiteID,
+	websiteURL,
+	crawlID string,
+) ([]job, error) {
 	var followups []job
-	var companyID *string
-	err := tx.QueryRow(ctx, `SELECT id::text FROM companies WHERE organization_id = $1 AND domain = $2 LIMIT 1`,
-		current.organizationID, domain,
-	).Scan(&companyID)
-	if err == pgx.ErrNoRows {
-		companyID = nil
-	} else if err != nil {
-		return nil, fmt.Errorf("find matching company: %w", err)
-	}
-	if companyID != nil {
-		if err := importCrawlContacts(ctx, tx, current, *companyID, crawlID); err != nil {
-			return nil, err
-		}
-	}
 	for _, strategy := range []string{"mobile", "desktop"} {
 		var jobID string
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO pagespeed_scan_jobs (
-				id, organization_id, created_by_user_id, company_id, website_id,
+				id, organization_id, created_by_user_id, website_id,
 				website_url, strategy, status, attempts, created_at, updated_at
-			) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, 'queued', 0, now(), now())
+			) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, 'queued', 0, now(), now())
 			RETURNING id::text
-		`, current.organizationID, current.userID, companyID, websiteID, websiteURL, strategy).Scan(&jobID); err != nil {
+		`, current.organizationID, current.userID, websiteID, websiteURL, strategy).Scan(&jobID); err != nil {
 			return nil, fmt.Errorf("queue PageSpeed %s scan: %w", strategy, err)
 		}
 
-		if companyID != nil {
-			if _, err := tx.Exec(ctx, `INSERT INTO pagespeed_scan_job_companies (job_id, company_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, jobID, *companyID); err != nil {
-				return nil, fmt.Errorf("link PageSpeed scan to company: %w", err)
-			}
-		}
 		followups = append(followups, job{queue: queue{jobType: "pagespeed", key: "pagespeed-scan:jobs"}, id: jobID})
 	}
 	var crawledAt time.Time
@@ -424,27 +420,20 @@ func (r *Runner) insertFollowupJobs(ctx context.Context, tx pgx.Tx, current clai
 	return followups, nil
 }
 
-func importCrawlContacts(ctx context.Context, tx pgx.Tx, current claimedJob, companyID, crawlID string) error {
-	var emailsJSON, phonesJSON []byte
-	if err := tx.QueryRow(ctx, `
-		SELECT emails, phones FROM website_crawls
-		WHERE id = $1 AND organization_id = $2
-	`, crawlID, current.organizationID).Scan(&emailsJSON, &phonesJSON); err != nil {
-		return fmt.Errorf("load extracted crawl contacts: %w", err)
-	}
-	var emails, phones []string
-	if err := json.Unmarshal(emailsJSON, &emails); err != nil {
-		return fmt.Errorf("decode extracted emails: %w", err)
-	}
-	if err := json.Unmarshal(phonesJSON, &phones); err != nil {
-		return fmt.Errorf("decode extracted phones: %w", err)
-	}
+func importCrawlContacts(
+	ctx context.Context,
+	tx pgx.Tx,
+	current claimedJob,
+	websiteID string,
+	emails []string,
+	phones []string,
+) error {
 	rows, err := tx.Query(ctx, `
 		SELECT business_email, business_phone FROM contacts
-		WHERE company_id = $1
-	`, companyID)
+		WHERE website_id = $1 AND organization_id = $2
+	`, websiteID, current.organizationID)
 	if err != nil {
-		return fmt.Errorf("load existing company contacts: %w", err)
+		return fmt.Errorf("load existing website contacts: %w", err)
 	}
 	emailSet, phoneSet := map[string]struct{}{}, map[string]struct{}{}
 	for rows.Next() {
@@ -475,10 +464,10 @@ func importCrawlContacts(ctx context.Context, tx pgx.Tx, current claimedJob, com
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO contacts (
-				id, organization_id, created_by_user_id, company_id,
+				id, organization_id, created_by_user_id, website_id,
 				business_email, is_publicly_listed
 			) VALUES (gen_random_uuid(), $1, $2, $3, $4, true)
-		`, current.organizationID, current.userID, companyID, normalized); err != nil {
+		`, current.organizationID, current.userID, websiteID, normalized); err != nil {
 			return fmt.Errorf("import crawled email contact: %w", err)
 		}
 		emailSet[normalized] = struct{}{}
@@ -494,10 +483,10 @@ func importCrawlContacts(ctx context.Context, tx pgx.Tx, current claimedJob, com
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO contacts (
-				id, organization_id, created_by_user_id, company_id,
+				id, organization_id, created_by_user_id, website_id,
 				business_phone, is_publicly_listed
 			) VALUES (gen_random_uuid(), $1, $2, $3, $4, true)
-		`, current.organizationID, current.userID, companyID, normalized); err != nil {
+		`, current.organizationID, current.userID, websiteID, normalized); err != nil {
 			return fmt.Errorf("import crawled phone contact: %w", err)
 		}
 		phoneSet[key] = struct{}{}
