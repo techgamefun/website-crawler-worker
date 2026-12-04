@@ -26,6 +26,11 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
+      - name: Install Chromium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends chromium
+
       - name: Test crawler worker
         run: go test ./...
 
@@ -37,7 +42,12 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
-          WEB_CRAWLER_SERVICE_URLS: ${{ secrets.WEB_CRAWLER_SERVICE_URLS }}
+          B2_S3_ENDPOINT: ${{ secrets.B2_S3_ENDPOINT }}
+          B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          B2_APP_KEY: ${{ secrets.B2_APP_KEY }}
+          B2_REGION: ${{ secrets.B2_REGION }}
+          B2_BUCKET_NAME: ${{ secrets.B2_BUCKET_NAME }}
+          CHROME_EXECUTABLE_PATH: /usr/bin/chromium
           WORKER_CONCURRENCY: "10"
           CRAWL_JOB_CONCURRENCY: "5"
           WORKER_POLL_INTERVAL: 2s

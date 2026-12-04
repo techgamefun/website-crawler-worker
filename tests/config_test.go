@@ -50,26 +50,34 @@ func TestLoadConfigRequiresIdleIntervalToAllowRecovery(t *testing.T) {
 	}
 }
 
-func TestLoadConfigNormalizesCrawlerURLPool(t *testing.T) {
+func TestLoadConfigLoadsEmbeddedCrawlerOptions(t *testing.T) {
 	values := baseConfig()
-	values["WEB_CRAWLER_SERVICE_URLS"] = " https://one.example/health, https://two.example/,https://one.example "
+	values["CRAWL_MAX_PAGES"] = "8"
+	values["CHROME_EXECUTABLE_PATH"] = "/usr/bin/chromium"
 	config, err := worker.LoadConfig(lookup(values))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(config.CrawlerServiceURLs) != 2 ||
-		config.CrawlerServiceURLs[0] != "https://one.example" ||
-		config.CrawlerServiceURLs[1] != "https://two.example" {
-		t.Fatalf("crawler URLs = %#v, want normalized unique pool", config.CrawlerServiceURLs)
+	if config.Crawler.MaxPages != 8 || config.Crawler.ChromeExecutable != "/usr/bin/chromium" {
+		t.Fatalf("crawler config = %#v", config.Crawler)
 	}
 }
 
-func TestLoadConfigRequiresCrawlerServiceURLList(t *testing.T) {
+func TestLoadConfigRequiresB2Settings(t *testing.T) {
 	values := baseConfig()
-	delete(values, "WEB_CRAWLER_SERVICE_URLS")
+	delete(values, "B2_BUCKET_NAME")
 	_, err := worker.LoadConfig(lookup(values))
-	if err == nil || !strings.Contains(err.Error(), "WEB_CRAWLER_SERVICE_URLS") {
-		t.Fatalf("expected crawler URL validation error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "B2_BUCKET_NAME") {
+		t.Fatalf("expected missing B2 settings error, got %v", err)
+	}
+}
+
+func TestLoadConfigRequiresSecureB2Endpoint(t *testing.T) {
+	values := baseConfig()
+	values["B2_S3_ENDPOINT"] = "http://s3.us-west-004.backblazeb2.com"
+	_, err := worker.LoadConfig(lookup(values))
+	if err == nil || !strings.Contains(err.Error(), "B2_S3_ENDPOINT") {
+		t.Fatalf("expected invalid B2 endpoint error, got %v", err)
 	}
 }
 
@@ -103,6 +111,10 @@ func baseConfig() map[string]string {
 		"DATABASE_URL":             "postgres://worker:secret@db.example.test/app",
 		"UPSTASH_REDIS_REST_URL":   "https://redis.example.test",
 		"UPSTASH_REDIS_REST_TOKEN": "redis-token",
-		"WEB_CRAWLER_SERVICE_URLS": "https://crawler.example.test",
+		"B2_S3_ENDPOINT":           "https://s3.us-west-004.backblazeb2.com",
+		"B2_KEY_ID":                "b2-key-id",
+		"B2_APP_KEY":               "b2-app-key",
+		"B2_REGION":                "us-west-004",
+		"B2_BUCKET_NAME":           "private-crawl-data",
 	}
 }

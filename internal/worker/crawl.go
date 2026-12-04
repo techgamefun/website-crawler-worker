@@ -1,25 +1,27 @@
 package worker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"website-crawler-worker/internal/crawler"
 )
 
 type crawlResponse struct {
+	SchemaVersion  int         `json:"schema_version"`
 	WebsiteURL     string      `json:"website_url"`
-	SiteType       *string     `json:"site_type"`
-	WebsiteTopics  []string    `json:"website_topics"`
-	Language       *string     `json:"language"`
+	SiteType       *string     `json:"site_type,omitempty"`
+	WebsiteTopics  []string    `json:"website_topics,omitempty"`
+	Language       *string     `json:"language,omitempty"`
 	HomePageURL    *string     `json:"home_page_url"`
 	HomeContent    *string     `json:"home_content"`
 	AboutPageURL   *string     `json:"about_page_url"`
@@ -32,11 +34,13 @@ type crawlResponse struct {
 	ContactContent *string     `json:"contact_content"`
 	GoalsPageURL   *string     `json:"goals_page_url"`
 	GoalsContent   *string     `json:"goals_content"`
-	Emails         []string    `json:"emails"`
+	Emails         []string    `json:"emails,omitempty"`
 	SocialLinks    []string    `json:"social_links"`
-	Phones         []string    `json:"phones"`
+	Phones         []string    `json:"phones,omitempty"`
 	Pages          []crawlPage `json:"pages"`
 }
+
+const crawlDocumentSchemaVersion = 3
 
 type crawlPage struct {
 	URL                   string            `json:"url"`
@@ -66,77 +70,8 @@ type retryableCrawlError struct {
 	detail string
 }
 
-var crawlerServiceRetryDelays = [...]time.Duration{
-	15 * time.Second,
-	30 * time.Second,
-	60 * time.Second,
-}
-
 func (e *retryableCrawlError) Error() string {
 	return e.detail
-}
-
-func (r *Runner) postCrawlerServiceWithRetry(
-	ctx context.Context,
-	path string,
-	body []byte,
-) (*http.Response, error) {
-	endpoint := r.NextCrawlerServiceURL() + path
-	return PostCrawlerRequestWithRetry(ctx, r.httpClient, endpoint, body, waitForCrawlerRetry)
-}
-
-// PostCrawlerRequestWithRetry posts a JSON request and retries transient failures.
-func PostCrawlerRequestWithRetry(
-	ctx context.Context,
-	client *http.Client,
-	endpoint string,
-	body []byte,
-	wait func(context.Context, time.Duration) error,
-) (*http.Response, error) {
-	for attempt := 0; ; attempt++ {
-		request, err := newJSONRequest(ctx, http.MethodPost, endpoint, body)
-		if err != nil {
-			return nil, err
-		}
-		response, err := client.Do(request)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if attempt >= len(crawlerServiceRetryDelays) {
-				return nil, fmt.Errorf("crawler service request failed after %d attempts: %w", attempt+1, err)
-			}
-		} else {
-			if !retryableCrawlerStatus(response.StatusCode) || attempt >= len(crawlerServiceRetryDelays) {
-				return response, nil
-			}
-			if response.Body != nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
-				_ = response.Body.Close()
-			}
-		}
-
-		if err := wait(ctx, crawlerServiceRetryDelays[attempt]); err != nil {
-			return nil, err
-		}
-	}
-}
-
-func retryableCrawlerStatus(statusCode int) bool {
-	return statusCode == http.StatusBadGateway ||
-		statusCode == http.StatusServiceUnavailable ||
-		statusCode == http.StatusGatewayTimeout
-}
-
-func waitForCrawlerRetry(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func (r *Runner) processCrawl(ctx context.Context, jobID string, current claimedJob) error {
@@ -162,46 +97,58 @@ func (r *Runner) processCrawl(ctx context.Context, jobID string, current claimed
 	} else if err != nil {
 		return fmt.Errorf("load crawl settings: %w", err)
 	}
-	requestBody, err := json.Marshal(map[string]any{
-		"website_url": current.websiteURL,
-		"max_pages":   maxPages,
-		"max_depth":   maxDepth,
+	if r.crawlerPool == nil {
+		return fmt.Errorf("embedded crawler manager pool is not initialized")
+	}
+	result, err := r.crawlerPool.Crawl(ctx, crawler.CrawlRequest{
+		WebsiteURL: current.websiteURL,
+		MaxPages:   &maxPages,
+		MaxDepth:   &maxDepth,
 	})
 	if err != nil {
-		return fmt.Errorf("encode crawler request: %w", err)
+		return mapCrawlFailure(err)
 	}
-	if err := r.WarmCrawlerServices(ctx); err != nil {
-		return err
-	}
-	response, err := r.postCrawlerServiceWithRetry(ctx, "/crawl", requestBody)
+	crawlResult, err := crawlResponseFromResult(result)
 	if err != nil {
-		return fmt.Errorf("crawler service request failed: %w", err)
+		return fmt.Errorf("map embedded crawler result: %w", err)
 	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		var detail struct {
-			Detail string `json:"detail"`
-		}
-		_ = json.Unmarshal(body, &detail)
-		if detail.Detail == "" {
-			detail.Detail = fmt.Sprintf("Crawler service returned HTTP %d.", response.StatusCode)
-		}
-		var code string
-		_ = json.Unmarshal(body, &struct {
-			Code *string `json:"code"`
-		}{Code: &code})
-		if code == "dns_resolution" || code == "connection_refused" || code == "timeout" || code == "blocked" {
-			return &retryableCrawlError{detail: detail.Detail}
-		}
-		return fmt.Errorf("%s", detail.Detail)
-	}
+	return r.persistCrawl(ctx, jobID, current, crawlResult)
+}
 
-	var result crawlResponse
-	if err := json.NewDecoder(io.LimitReader(response.Body, 16<<20)).Decode(&result); err != nil {
-		return fmt.Errorf("decode crawler response: %w", err)
+func mapCrawlFailure(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &retryableCrawlError{detail: err.Error()}
 	}
-	return r.persistCrawl(ctx, jobID, current, result)
+	var crawlError *crawler.CrawlError
+	if errors.As(err, &crawlError) {
+		switch crawlError.FailureCode() {
+		case "dns_resolution", "connection_refused", "timeout", "blocked":
+			return &retryableCrawlError{detail: crawlError.Error()}
+		}
+	}
+	return err
+}
+
+func crawlResponseFromResult(result crawler.CrawlResult) (crawlResponse, error) {
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return crawlResponse{}, err
+	}
+	var response crawlResponse
+	if err := json.Unmarshal(encoded, &response); err != nil {
+		return crawlResponse{}, err
+	}
+	return response, nil
+}
+
+func crawlDocumentForStorage(result crawlResponse) crawlResponse {
+	result.SchemaVersion = crawlDocumentSchemaVersion
+	result.SiteType = nil
+	result.WebsiteTopics = nil
+	result.Language = nil
+	result.Emails = nil
+	result.Phones = nil
+	return result
 }
 
 func isExcludedDomain(ctx context.Context, db *pgxpool.Pool, organizationID, websiteURL string) (bool, error) {
@@ -232,18 +179,6 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 	if err != nil {
 		return fmt.Errorf("crawler returned invalid website URL: %w", err)
 	}
-	signals := make([]json.RawMessage, 0, len(result.Pages))
-	for _, page := range result.Pages {
-		encoded, err := json.Marshal(page)
-		if err != nil {
-			return fmt.Errorf("encode crawler page signals: %w", err)
-		}
-		signals = append(signals, encoded)
-	}
-	signalsJSON, err := marshalJSONText(signals)
-	if err != nil {
-		return fmt.Errorf("encode crawl signals: %w", err)
-	}
 	topics := result.WebsiteTopics
 	if topics == nil {
 		topics = []string{}
@@ -252,9 +187,16 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 	if err != nil {
 		return fmt.Errorf("encode website topics: %w", err)
 	}
-	socialJSON, err := marshalJSONText(result.SocialLinks)
+	crawlJSON, err := json.Marshal(crawlDocumentForStorage(result))
 	if err != nil {
-		return fmt.Errorf("encode crawl social links: %w", err)
+		return fmt.Errorf("encode crawl document: %w", err)
+	}
+	compressedPages, err := compressCrawlPages(crawlJSON)
+	if err != nil {
+		return fmt.Errorf("compress full crawl pages: %w", err)
+	}
+	if r.pageDataStorage == nil {
+		return fmt.Errorf("B2 crawl page storage is not initialized")
 	}
 
 	tx, err := r.database.Begin(ctx)
@@ -262,38 +204,59 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 		return fmt.Errorf("begin crawl persistence: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	var previousPageDataKey pgtype.Text
+	err = tx.QueryRow(ctx, `
+		SELECT page_data_object_key
+		FROM website_crawls
+		WHERE organization_id = $1 AND website_url = $2
+		FOR UPDATE
+	`, current.organizationID, result.WebsiteURL).Scan(&previousPageDataKey)
+	if err != nil && err != pgx.ErrNoRows {
+		return fmt.Errorf("load previous crawl page object: %w", err)
+	}
 	var crawlID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO website_crawls (
-			id, organization_id, created_by_user_id, website_url, site_type,
-			home_page_url, home_content, about_page_url, about_content,
-			blog_page_url, blog_content, service_page_url, service_content,
-			contact_page_url, contact_content, goals_page_url, goals_content,
-			classification_signals, social_links, source, crawled_at
+			id, organization_id, created_by_user_id, website_url, source, crawled_at
 		) VALUES (
-			gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-			$11, $12, $13, $14, $15, $16, $17, $18, 'crawler', now()
+			gen_random_uuid(), $1, $2, $3, 'crawler', now()
 		)
 		ON CONFLICT (organization_id, website_url) DO UPDATE SET
 			created_by_user_id = EXCLUDED.created_by_user_id,
-			site_type = COALESCE(EXCLUDED.site_type, website_crawls.site_type),
-			home_page_url = EXCLUDED.home_page_url, home_content = EXCLUDED.home_content,
-			about_page_url = EXCLUDED.about_page_url, about_content = EXCLUDED.about_content,
-			blog_page_url = EXCLUDED.blog_page_url, blog_content = EXCLUDED.blog_content,
-			service_page_url = EXCLUDED.service_page_url, service_content = EXCLUDED.service_content,
-			contact_page_url = EXCLUDED.contact_page_url, contact_content = EXCLUDED.contact_content,
-			goals_page_url = EXCLUDED.goals_page_url, goals_content = EXCLUDED.goals_content,
-			classification_signals = EXCLUDED.classification_signals,
-			social_links = EXCLUDED.social_links, source = 'crawler', crawled_at = now()
+			source = 'crawler', crawled_at = now()
 		RETURNING id::text
-	`, current.organizationID, current.userID, result.WebsiteURL, result.SiteType,
-		result.HomePageURL, result.HomeContent, result.AboutPageURL, result.AboutContent,
-		result.BlogPageURL, result.BlogContent, result.ServicePageURL, result.ServiceContent,
-		result.ContactPageURL, result.ContactContent, result.GoalsPageURL, result.GoalsContent,
-		signalsJSON, socialJSON,
-	).Scan(&crawlID)
+	`, current.organizationID, current.userID, result.WebsiteURL).Scan(&crawlID)
 	if err != nil {
 		return fmt.Errorf("save website crawl: %w", err)
+	}
+	objectKey, err := newCrawlPageObjectKey(current.organizationID, crawlID)
+	if err != nil {
+		return fmt.Errorf("create crawl page object key: %w", err)
+	}
+	preserveObject := false
+	defer func() {
+		if preserveObject {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := r.pageDataStorage.Delete(cleanupCtx, objectKey); err != nil {
+			r.logger.Error(
+				"could not clean up uncommitted B2 crawl object",
+				"object_key", objectKey,
+				"error", err,
+			)
+		}
+	}()
+	if err := r.pageDataStorage.Put(ctx, objectKey, compressedPages); err != nil {
+		return fmt.Errorf("upload crawl pages to B2: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE website_crawls
+		SET page_data_object_key = $2, page_data_schema_version = $3
+		WHERE id = $1
+	`, crawlID, objectKey, crawlDocumentSchemaVersion); err != nil {
+		return fmt.Errorf("save B2 crawl object reference: %w", err)
 	}
 	var websiteID string
 	category := result.SiteType
@@ -353,8 +316,21 @@ func (r *Runner) persistCrawl(ctx context.Context, jobID string, current claimed
 	if err != nil {
 		return err
 	}
+	preserveObject = true
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit crawl result: %w", err)
+	}
+	if previousPageDataKey.Valid && previousPageDataKey.String != "" &&
+		previousPageDataKey.String != objectKey {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := r.pageDataStorage.Delete(cleanupCtx, previousPageDataKey.String); err != nil {
+			r.logger.Error(
+				"could not remove superseded B2 crawl object",
+				"object_key", previousPageDataKey.String,
+				"error", err,
+			)
+		}
+		cancel()
 	}
 	for _, followup := range followups {
 		if err := r.redis.push(ctx, followup.queue.key, followup.id); err != nil {
@@ -502,15 +478,6 @@ func phoneKey(value string) string {
 		}
 	}
 	return digits.String()
-}
-
-func newJSONRequest(ctx context.Context, method, endpoint string, body []byte) (*http.Request, error) {
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("create JSON request: %w", err)
-	}
-	request.Header.Set("Content-Type", "application/json")
-	return request, nil
 }
 
 func pageTypeForCategory(category *string) *string {

@@ -6,13 +6,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	crawlerconfig "website-crawler-worker/internal/config"
 )
 
 type Config struct {
 	DatabaseURL         string
 	RedisRESTURL        string
 	RedisRESTToken      string
-	CrawlerServiceURLs  []string
+	Crawler             crawlerconfig.Config
+	B2S3Endpoint        string
+	B2KeyID             string
+	B2AppKey            string
+	B2Region            string
+	B2BucketName        string
 	Concurrency         int
 	CrawlJobConcurrency int
 	PollInterval        time.Duration
@@ -35,15 +42,30 @@ func LoadConfig(lookup LookupEnv) (Config, error) {
 	config.DatabaseURL = env(lookup, "DATABASE_URL")
 	config.RedisRESTURL = strings.TrimRight(env(lookup, "UPSTASH_REDIS_REST_URL"), "/")
 	config.RedisRESTToken = env(lookup, "UPSTASH_REDIS_REST_TOKEN")
+	config.B2S3Endpoint = strings.TrimRight(env(lookup, "B2_S3_ENDPOINT"), "/")
+	config.B2KeyID = env(lookup, "B2_KEY_ID")
+	config.B2AppKey = env(lookup, "B2_APP_KEY")
+	config.B2Region = env(lookup, "B2_REGION")
+	config.B2BucketName = env(lookup, "B2_BUCKET_NAME")
 
-	urls, err := loadCrawlerServiceURLs(lookup)
+	crawlerConfig, err := crawlerconfig.LoadWithLookup(crawlerconfig.LookupEnv(lookup))
 	if err != nil {
 		return Config{}, err
 	}
-	config.CrawlerServiceURLs = urls
+	config.Crawler = crawlerConfig
 
 	if config.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
+	}
+	if config.B2S3Endpoint == "" || config.B2KeyID == "" || config.B2AppKey == "" ||
+		config.B2Region == "" || config.B2BucketName == "" {
+		return Config{}, fmt.Errorf("B2_S3_ENDPOINT, B2_KEY_ID, B2_APP_KEY, B2_REGION, and B2_BUCKET_NAME are required")
+	}
+	b2Endpoint, err := url.Parse(config.B2S3Endpoint)
+	if err != nil || b2Endpoint.Scheme != "https" || b2Endpoint.Host == "" ||
+		(b2Endpoint.Path != "" && b2Endpoint.Path != "/") ||
+		b2Endpoint.RawQuery != "" || b2Endpoint.Fragment != "" {
+		return Config{}, fmt.Errorf("B2_S3_ENDPOINT must be an absolute HTTPS endpoint without a path, query, or fragment")
 	}
 	databaseURL, err := url.Parse(config.DatabaseURL)
 	if err != nil || (databaseURL.Scheme != "postgres" && databaseURL.Scheme != "postgresql") || databaseURL.Host == "" {
@@ -105,39 +127,6 @@ func LoadConfig(lookup LookupEnv) (Config, error) {
 		return Config{}, fmt.Errorf("WORKER_EXIT_WHEN_IDLE must be true when WORKER_MAX_JOBS_PER_RUN is set")
 	}
 	return config, nil
-}
-
-func loadCrawlerServiceURLs(lookup LookupEnv) ([]string, error) {
-	configured := env(lookup, "WEB_CRAWLER_SERVICE_URLS")
-	if configured == "" {
-		return nil, fmt.Errorf("WEB_CRAWLER_SERVICE_URLS is required")
-	}
-
-	seen := make(map[string]struct{})
-	urls := make([]string, 0)
-	for _, value := range strings.Split(configured, ",") {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			return nil, fmt.Errorf("crawler service URL list must not contain empty entries")
-		}
-		value = strings.TrimRight(value, "/")
-		if strings.HasSuffix(strings.ToLower(value), "/health") {
-			value = strings.TrimRight(value[:len(value)-len("/health")], "/")
-		}
-		parsed, err := url.Parse(value)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return nil, fmt.Errorf("crawler service URLs must be absolute HTTP(S) URLs")
-		}
-		if _, exists := seen[value]; exists {
-			continue
-		}
-		seen[value] = struct{}{}
-		urls = append(urls, value)
-	}
-	if len(urls) == 0 {
-		return nil, fmt.Errorf("at least one crawler service URL is required")
-	}
-	return urls, nil
 }
 
 func env(lookup LookupEnv, key string) string {

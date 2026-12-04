@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"website-crawler-worker/internal/crawler"
 )
 
 const crawlQueueKey = "website-crawl:jobs"
@@ -37,20 +38,17 @@ type claimedJob struct {
 }
 
 type Runner struct {
-	config                  Config
-	logger                  *slog.Logger
-	redis                   *redisREST
-	httpClient              *http.Client
-	database                *pgxpool.Pool
-	crawlSlots              chan struct{}
-	crawlSlotFreed          chan struct{}
-	crawlerPoolMu           sync.Mutex
-	readyCrawlerServiceURLs []string
-	crawlerPoolWarmUntil    time.Time
-	crawlerIndex            atomic.Uint64
-	inFlight                atomic.Int32
-	jobsDispatched          atomic.Int32
-	lastActivity            atomic.Int64
+	config          Config
+	logger          *slog.Logger
+	redis           *redisREST
+	database        *pgxpool.Pool
+	pageDataStorage pageDataStorage
+	crawlerPool     *crawler.ManagerPool
+	crawlSlots      chan struct{}
+	crawlSlotFreed  chan struct{}
+	inFlight        atomic.Int32
+	jobsDispatched  atomic.Int32
+	lastActivity    atomic.Int64
 }
 
 func New(config Config, logger *slog.Logger) *Runner {
@@ -59,19 +57,32 @@ func New(config Config, logger *slog.Logger) *Runner {
 		logger:         logger,
 		redis:          newRedisREST(config.RedisRESTURL, config.RedisRESTToken),
 		crawlSlotFreed: make(chan struct{}, 1),
-		httpClient: &http.Client{
-			Timeout: 90 * time.Second,
-		},
 	}
 }
 
 func (r *Runner) Run(ctx context.Context) error {
+	pageDataStorage, err := newB2PageDataStorage(ctx, r.config)
+	if err != nil {
+		return err
+	}
+	r.pageDataStorage = pageDataStorage
+
 	database, err := openDatabase(ctx, r.config.DatabaseURL, r.config.Concurrency)
 	if err != nil {
 		return err
 	}
 	r.database = database
 	r.crawlSlots = make(chan struct{}, r.config.CrawlJobConcurrency)
+	crawlerPool, err := crawler.NewManagerPool(r.config.Crawler, r.config.CrawlJobConcurrency)
+	if err != nil {
+		return fmt.Errorf("initialize crawler managers: %w", err)
+	}
+	r.crawlerPool = crawlerPool
+	defer func() {
+		if err := crawlerPool.Close(); err != nil {
+			r.logger.Error("close embedded browser managers", "error", err)
+		}
+	}()
 	defer database.Close()
 	r.markActivity()
 	pollCtx, stopPolling := context.WithCancel(ctx)
@@ -96,7 +107,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		"website crawler worker started",
 		"concurrency", r.config.Concurrency,
 		"crawl_job_concurrency", r.config.CrawlJobConcurrency,
-		"crawler_service_count", len(r.config.CrawlerServiceURLs),
+		"crawler_manager_count", r.config.CrawlJobConcurrency,
 		"queue", crawlQueueKey,
 	)
 	ticker := time.NewTicker(r.config.PollInterval)
@@ -327,16 +338,4 @@ func (r *Runner) tryReserveCrawlSlot() bool {
 
 func (r *Runner) releaseCrawlSlot() {
 	<-r.crawlSlots
-}
-
-// NextCrawlerServiceURL returns the next configured crawler endpoint in round-robin order.
-func (r *Runner) NextCrawlerServiceURL() string {
-	r.crawlerPoolMu.Lock()
-	urls := r.readyCrawlerServiceURLs
-	if len(urls) == 0 {
-		urls = r.config.CrawlerServiceURLs
-	}
-	r.crawlerPoolMu.Unlock()
-	next := r.crawlerIndex.Add(1) - 1
-	return urls[next%uint64(len(urls))]
 }
